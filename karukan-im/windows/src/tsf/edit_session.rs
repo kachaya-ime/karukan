@@ -196,7 +196,12 @@ pub(crate) fn update_preedit(
     if text.is_empty() {
         let active = composition.try_borrow_mut().ok().and_then(|mut c| c.take());
         if let Some(active) = active {
-            unsafe { active.EndComposition(edit_cookie)? };
+            unsafe {
+                if let Ok(range) = active.GetRange() {
+                    let _ = range.SetText(edit_cookie, 0, &[]);
+                }
+                active.EndComposition(edit_cookie)?;
+            }
         }
         if let Ok(mut popup) = candidate_popup.try_borrow_mut() {
             popup.hide();

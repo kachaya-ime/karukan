@@ -30,7 +30,7 @@ use crate::{
 };
 
 use super::compartment::{
-    get_ime_openclose, set_ime_openclose, set_input_mode_conversion,
+    get_ime_openclose, is_keyboard_disabled, set_ime_openclose, set_input_mode_conversion,
     toggle_ime_openclose,
 };
 use super::key_handler::current_modifiers;
@@ -366,7 +366,8 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
     }
 
     fn GetIcon(&self) -> windows::core::Result<HICON> {
-        let is_open = get_ime_openclose(&self.thread_mgr).unwrap_or(true);
+        let is_open = get_ime_openclose(&self.thread_mgr).unwrap_or(true)
+            && !is_keyboard_disabled(&self.thread_mgr, None);
         if !is_open {
             return load_resource_icon(RES_ID_ICON_ALPHA);
         }
@@ -374,7 +375,8 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
     }
 
     fn GetText(&self) -> windows::core::Result<BSTR> {
-        let is_open = get_ime_openclose(&self.thread_mgr).unwrap_or(true);
+        let is_open = get_ime_openclose(&self.thread_mgr).unwrap_or(true)
+            && !is_keyboard_disabled(&self.thread_mgr, None);
         if !is_open {
             return Ok(BSTR::from("A"));
         }

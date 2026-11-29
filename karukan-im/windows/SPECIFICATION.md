@@ -29,6 +29,11 @@ TSF のグローバルコンパートメント (`GUID_COMPARTMENT_KEYBOARD_OPENC
 | **直接入力モード**<br/>(半角英数) | `0` (`false`) | `TF_CONVERSIONMODE_ALPHANUMERIC` (`0x00`) | `RES_ID_ICON_ALPHA` (`3`)<br/>テキスト: **`A`** | IME開閉キー以外のすべてのキー入力を消費せず、アプリケーションへ直接スルーする。 |
 
 ### 2.2 モード遷移時の動作仕様
+- **テキスト入力先がない場合（非テキスト入力コンテキスト）の自動スルーおよび英字表示**:
+  - フォーカス先のドキュメントが存在しない場合、読み取り専用 (`TF_SD_READONLY`) の場合、または TSF の `GUID_COMPARTMENT_KEYBOARD_DISABLED` / `GUID_COMPARTMENT_EMPTYCONTEXT` が有効な場合（エクスプローラーのファイル一覧など）は、テキスト入力不可状態と判定する。
+  - この状態ではシステムトレイ（言語バー）の表示を英字モード（`A`）とし、IME開閉キー以外のすべてのキー入力（単体キーおよび `Ctrl+C`, `Ctrl+V` 等）を消費せずOS・アプリケーションへそのまま処理させる。
+- **未入力（Empty）時の `Ctrl` ショートカット素通し**:
+  - ひらがなモードであっても未入力状態（プリエディットが存在しない状態）では、`Ctrl + Shift + L`（ライブ変換トグル）以外のすべての `Ctrl` 併用キー（`Ctrl + C`, `Ctrl + V`, `Ctrl + X`, `Ctrl + A`, `Ctrl + Z` 等）を `OnTestKeyDown` の段階で消費せず（`BOOL(0)`）、OSおよびアプリケーションへそのまま処理させる。
 - **日本語入力（ひらがな）→ 直接入力への遷移時**:
   - 未確定文字列（Composition）が存在する場合は即座に `EndComposition` で終了し、候補ウィンドウおよび補助テキストを非表示にする。
   - エンジン状態 (`InputMethodEngine::reset`) および周辺文脈 (`set_surrounding_context("", "")`) をクリアする。

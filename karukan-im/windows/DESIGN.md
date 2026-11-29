@@ -227,6 +227,7 @@ sequenceDiagram
 | **直接入力 (IME OFF)** | `VK_NONCONVERT` (無変換), `VK_DBE_ALPHANUMERIC` (英数), `VK_IME_OFF` (`0x1A`) | IMEをOFF (`TF_CONVERSIONMODE_ALPHANUMERIC`) に切り替える。 |
 | **日本語入力 (IME ON / ひらがな復帰)** | `VK_CONVERT` (変換), `VK_KANA` (かな), `VK_DBE_HIRAGANA` (`0xF2`), `VK_IME_ON` (`0x16`) | IMEがOFFならONにする。ON時はひらがなモードへ戻し、エンジンの `Keysym::HENKAN` を送出してサブモード復帰を行う。 |
 | **フォーカス喪失・ドキュメント切替時** | `ITfKeyEventSink::OnSetFocus(FALSE)`, `ITfThreadFocusSink::OnKillThreadFocus`, `ITfThreadMgrEventSink::OnSetFocus` | 候補ウィンドウと補助テキストを即座に非表示にし、アクティブなコンポジション（未確定文字列）が存在する場合のみ終了編集セッションを発行・参照破棄して、エンジンを初期状態 (`reset()`) へ即時移行する。 |
+| **非テキスト入力先 / ショートカット素通し** | 非編集コンテキスト (`GUID_COMPARTMENT_KEYBOARD_DISABLED` / `EMPTYCONTEXT` / `TF_SD_READONLY` / フォーカスなし) および未変換時の `Ctrl + *` | ・テキスト入力先がない場合（エクスプローラーのファイル一覧等）はトレイアイコンを `A` 表示とし、すべてのキーを `OnTestKeyDown` で `BOOL(0)` としてOSへ素通しする。<br/>・未変換時 (`engine.is_empty()`) は `Ctrl + Shift + L` 以外のすべての `Ctrl` ショートカット (`Ctrl+C`, `Ctrl+V` 等) を `OnTestKeyDown` で消費せずOS/アプリへ直接処理させる。 |
 | **文字種一括変換** | `F6` (`0x75`) 〜 `F10` (`0x79`) | プリエディット中に押下された場合、F6:ひらがな候補、F7:全角カタカナ候補、F8:半角ｶﾀｶﾅ候補を表示し、F9:全角英数、F10:半角英数（連打で小文字/大文字/先頭大文字）に変換する。 |
 | **エンジン制御・特殊コマンド** | `Ctrl + Shift + L`, 「でばっぐもーど」, 「ばーじょん」 | ・`Ctrl + Shift + L`: ライブ変換の有効/無効トグル。<br/>・「でばっぐもーど」変換確定: 候補ウィンドウ下部（推論時間等の詳細情報）の表示/非表示を切り替え（`Ctrl+Shift+V` はアプリへスルー）。<br/>・「ばーじょん」変換: エンジンのビルドバージョンを候補表示・確定。<br/>・`Ctrl + I/K/R/T/J`: エンジン定義の各種変換・ショートカットを実行。 |
 

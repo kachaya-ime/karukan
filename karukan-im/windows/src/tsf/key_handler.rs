@@ -10,8 +10,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfContext, ITfDocumentMgr, ITfEditSession, ITfKeyEventSink,
-    ITfKeyEventSink_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr,
-    ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    ITfKeyEventSink_Impl, ITfLangBarItemSink, ITfThreadFocusSink, ITfThreadFocusSink_Impl,
+    ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
 };
 
 use crate::engine_client::EngineClient;
@@ -22,7 +22,8 @@ use crate::{
 
 use super::candidate_window::CandidatePopup;
 use super::compartment::{
-    get_ime_openclose, get_input_mode_conversion, set_ime_openclose, set_input_mode_conversion,
+    get_ime_openclose, get_input_mode_conversion, is_keyboard_disabled, set_ime_openclose,
+    set_input_mode_conversion,
 };
 use super::edit_session::{capture_surrounding_text, EditSession, EDIT_SESSION_FLAGS};
 
@@ -234,6 +235,27 @@ fn control_keysym(virtual_key: u16) -> Option<u32> {
     }
 }
 
+/// 通常のキー入力 (`translate_key` 通過後) を `OnTestKeyDown` で IME が消費するか判定する。
+///
+/// - `Alt` / `Win` (`super_key`) 併用時は常に OS / アプリのショートカットを優先してスルーする。
+/// - 未変換時 (`active == false`) は、通常の印字可能文字（`Ctrl` なし）または `Ctrl+Shift+L`（ライブ変換トグル）のみを消費し、
+///   `Ctrl+C` / `Ctrl+V` / `Ctrl+X` / `Ctrl+Z` / `Ctrl+A` などのショートカットはすべて OS / アプリへスルーする。
+/// - 変換・プリエディット中 (`active == true`) は、エンジンにキーを送って編集・候補操作・Ctrlショートカットを処理させる。
+pub(crate) fn should_test_consume_key(
+    keysym: Keysym,
+    modifiers: &KeyModifiers,
+    active: bool,
+) -> bool {
+    if modifiers.alt_key || modifiers.super_key {
+        return false;
+    }
+    let global_control_binding = modifiers.control_key
+        && modifiers.shift_key
+        && matches!(keysym.0, 0x004c | 0x006c);
+    let is_plain_printable = keysym.is_printable() && !modifiers.control_key;
+    is_plain_printable || active || global_control_binding
+}
+
 #[implement(ITfKeyEventSink, ITfThreadFocusSink, ITfThreadMgrEventSink)]
 pub(crate) struct KeyHandler {
     pub(crate) engine: Rc<EngineClient>,
@@ -242,9 +264,18 @@ pub(crate) struct KeyHandler {
     pub(crate) thread_id: u32,
     pub(crate) composition: Rc<RefCell<Option<ITfComposition>>>,
     pub(crate) candidate_popup: Rc<RefCell<CandidatePopup>>,
+    pub(crate) lang_bar_sink: Rc<RefCell<Option<ITfLangBarItemSink>>>,
 }
 
 impl KeyHandler_Impl {
+    fn notify_lang_bar(&self) {
+        if let Ok(borrow) = self.lang_bar_sink.try_borrow()
+            && let Some(sink) = borrow.as_ref()
+        {
+            let _ = unsafe { sink.OnUpdate(0x001F) };
+        }
+    }
+
     fn handle_focus_loss(&self, prev_doc_mgr: Option<&ITfDocumentMgr>) {
         // 候補ウィンドウおよび補助テキストを即座に非表示
         if let Ok(mut popup) = self.candidate_popup.try_borrow_mut() {
@@ -299,11 +330,13 @@ impl KeyHandler_Impl {
 impl ITfThreadFocusSink_Impl for KeyHandler_Impl {
     fn OnSetThreadFocus(&self) -> windows::core::Result<()> {
         self.engine.set_surrounding_context("", "");
+        self.notify_lang_bar();
         Ok(())
     }
 
     fn OnKillThreadFocus(&self) -> windows::core::Result<()> {
         self.handle_focus_loss(None);
+        self.notify_lang_bar();
         Ok(())
     }
 }
@@ -334,14 +367,17 @@ impl ITfThreadMgrEventSink_Impl for KeyHandler_Impl {
         } else {
             self.engine.set_surrounding_context("", "");
         }
+        self.notify_lang_bar();
         Ok(())
     }
 
     fn OnPushContext(&self, _pic: Ref<ITfContext>) -> windows::core::Result<()> {
+        self.notify_lang_bar();
         Ok(())
     }
 
     fn OnPopContext(&self, _pic: Ref<ITfContext>) -> windows::core::Result<()> {
+        self.notify_lang_bar();
         Ok(())
     }
 }
@@ -353,12 +389,13 @@ impl ITfKeyEventSink_Impl for KeyHandler_Impl {
         } else {
             self.engine.set_surrounding_context("", "");
         }
+        self.notify_lang_bar();
         Ok(())
     }
 
     fn OnTestKeyDown(
         &self,
-        _context: Ref<ITfContext>,
+        context: Ref<ITfContext>,
         wparam: windows::Win32::Foundation::WPARAM,
         lparam: windows::Win32::Foundation::LPARAM,
     ) -> windows::core::Result<BOOL> {
@@ -373,6 +410,12 @@ impl ITfKeyEventSink_Impl for KeyHandler_Impl {
         // 1. 直接入力（英数）切り替えキー（無変換、英数など）
         if is_ime_close_key(vk, &modifiers) {
             return Ok(BOOL(1));
+        }
+
+        // 2. テキスト入力先がない場合（エクスプローラーのファイル一覧、読み取り専用、
+        //    GUID_COMPARTMENT_KEYBOARD_DISABLED / EMPTYCONTEXT 等）はすべてのキーをOS/アプリへ直接スルーする
+        if is_keyboard_disabled(&self.thread_mgr, context.as_ref()) {
+            return Ok(BOOL(0));
         }
 
         // 3. IMEが閉じている（直接入力）状態の判定
@@ -400,28 +443,8 @@ impl ITfKeyEventSink_Impl for KeyHandler_Impl {
         let Some(keysym) = translate_key(vk, lparam.0) else {
             return Ok(BOOL(0));
         };
-        if modifiers.alt_key || modifiers.super_key {
-            return Ok(BOOL(0));
-        }
         let active = !self.engine.is_empty();
-        let control_binding = modifiers.control_key
-            && (matches!(
-                keysym.0,
-                0x0049
-                    | 0x0069
-                    | 0x004b
-                    | 0x006b
-                    | 0x0052
-                    | 0x0072
-                    | 0x0054
-                    | 0x0074
-                    | 0x004a
-                    | 0x006a
-            ) || (modifiers.shift_key
-                && matches!(keysym.0, 0x004c | 0x006c | 0x0056 | 0x0076)));
-        Ok(BOOL(
-            (keysym.is_printable() || active || control_binding) as i32,
-        ))
+        Ok(BOOL(should_test_consume_key(keysym, &modifiers, active) as i32))
     }
 
     fn OnTestKeyUp(
@@ -476,6 +499,11 @@ impl ITfKeyEventSink_Impl for KeyHandler_Impl {
                 &self.engine,
             )?;
             return Ok(BOOL(1));
+        }
+
+        // 2. テキスト入力先がない場合はすべてのキーをOS/アプリへ直接スルーする
+        if is_keyboard_disabled(&self.thread_mgr, context.as_ref()) {
+            return Ok(BOOL(0));
         }
 
         // 3. IMEが閉じている状態でのキー処理
@@ -778,5 +806,42 @@ mod tests {
         assert_eq!(convert_function_key("かな", 0x77), "ｶﾅ");   // F8
         assert_eq!(convert_function_key("abc123", 0x78), "ａｂｃ１２３"); // F9
         assert_eq!(convert_function_key("ａｂｃ１２３", 0x79), "abc123"); // F10
+    }
+
+    #[test]
+    fn ctrl_shortcuts_pass_through_to_os_when_idle() {
+        use super::should_test_consume_key;
+        use karukan_im::core::keycode::Keysym;
+
+        let ctrl = KeyModifiers {
+            control_key: true,
+            ..Default::default()
+        };
+        let ctrl_shift = KeyModifiers {
+            control_key: true,
+            shift_key: true,
+            ..Default::default()
+        };
+        let no_mods = KeyModifiers::default();
+
+        // 未変換時 (active = false) に Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+A / Ctrl+Z / Ctrl+K 等はすべてOSにスルーされる
+        for ch in ['C', 'V', 'X', 'A', 'Z', 'K', 'I', 'R', 'T', 'J'] {
+            let keysym = Keysym(ch as u32);
+            assert!(
+                !should_test_consume_key(keysym, &ctrl, false),
+                "Ctrl+{ch} should not be consumed when idle"
+            );
+        }
+        // Ctrl+Shift+V もスルーされる
+        assert!(!should_test_consume_key(Keysym('V' as u32), &ctrl_shift, false));
+
+        // Ctrl+Shift+L (ライブ変換トグル) は未変換時でもIMEが処理する
+        assert!(should_test_consume_key(Keysym('L' as u32), &ctrl_shift, false));
+
+        // 通常の文字キー (Ctrlなし) は未変換時にIMEが消費する
+        assert!(should_test_consume_key(Keysym('a' as u32), &no_mods, false));
+
+        // 変換中 (active = true) は Ctrl+K 等のキーもエンジンへ渡すため消費する
+        assert!(should_test_consume_key(Keysym('K' as u32), &ctrl, true));
     }
 }

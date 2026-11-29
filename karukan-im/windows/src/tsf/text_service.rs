@@ -4,10 +4,11 @@ use std::rc::Rc;
 use windows::core::{implement, Interface, Ref};
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::UI::TextServices::{
-    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, ITfClientId, ITfCompartmentEventSink, ITfKeyEventSink,
-    ITfKeystrokeMgr, ITfLangBarItemButton, ITfLangBarItemMgr, ITfSource, ITfTextInputProcessor,
-    ITfTextInputProcessor_Impl, ITfThreadFocusSink, ITfThreadMgr, ITfThreadMgrEventSink,
-    TF_MOD_ALT, TF_MOD_IGNORE_ALL_MODIFIER, TF_PRESERVEDKEY,
+    GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, ITfClientId, ITfCompartmentEventSink, ITfCompartmentMgr,
+    ITfKeyEventSink, ITfKeystrokeMgr, ITfLangBarItemButton, ITfLangBarItemMgr, ITfSource,
+    ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfThreadFocusSink, ITfThreadMgr,
+    ITfThreadMgrEventSink, TF_MOD_ALT, TF_MOD_IGNORE_ALL_MODIFIER, TF_PRESERVEDKEY,
 };
 
 use crate::engine_client::EngineClient;
@@ -95,6 +96,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
 
         let composition = Rc::new(RefCell::new(None));
         let candidate_popup = Rc::new(RefCell::new(CandidatePopup::default()));
+        let lang_bar_sink = Rc::new(RefCell::new(None));
         let key_sink: ITfKeyEventSink = KeyHandler {
             engine: engine.clone(),
             thread_mgr: thread_mgr.clone(),
@@ -102,6 +104,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             thread_id,
             composition,
             candidate_popup,
+            lang_bar_sink: lang_bar_sink.clone(),
         }
         .into();
 
@@ -139,7 +142,6 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
                 );
             }
         }
-        let lang_bar_sink = Rc::new(RefCell::new(None));
         let sink: ITfCompartmentEventSink = CompartmentSink {
             engine: engine.clone(),
             thread_mgr: thread_mgr.clone(),
@@ -150,8 +152,24 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             for guid in &[
                 GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
                 GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
+                GUID_COMPARTMENT_KEYBOARD_DISABLED,
+                GUID_COMPARTMENT_EMPTYCONTEXT,
             ] {
                 if let Ok(compartment) = unsafe { global.GetCompartment(guid) }
+                    && let Ok(source) = compartment.cast::<ITfSource>()
+                    && let Ok(cookie) =
+                        unsafe { source.AdviseSink(&ITfCompartmentEventSink::IID, &sink) }
+                {
+                    self.compartment_sources.borrow_mut().push((source, cookie));
+                }
+            }
+        }
+        if let Ok(thread_comp_mgr) = thread_mgr.cast::<ITfCompartmentMgr>() {
+            for guid in &[
+                GUID_COMPARTMENT_KEYBOARD_DISABLED,
+                GUID_COMPARTMENT_EMPTYCONTEXT,
+            ] {
+                if let Ok(compartment) = unsafe { thread_comp_mgr.GetCompartment(guid) }
                     && let Ok(source) = compartment.cast::<ITfSource>()
                     && let Ok(cookie) =
                         unsafe { source.AdviseSink(&ITfCompartmentEventSink::IID, &sink) }
