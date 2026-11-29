@@ -1096,7 +1096,13 @@ class KarukanInputMethodService : InputMethodService() {
             selectedCandidateIndex = -1
         }
 
-        val eventList = KeyEventMapper.charToKeyEventDataList(key, isShift)
+        val targetText = if (key.any { it in '\u3040'..'\u30FF' }) {
+            TextTransformUtils.hiraganaToRomaji(key)
+        } else {
+            key
+        }
+
+        val eventList = KeyEventMapper.charToKeyEventDataList(targetText, isShift)
         serviceScope.launch {
             for (eventData in eventList) {
                 val res = engine.processKeyAsync(
@@ -1123,7 +1129,8 @@ class KarukanInputMethodService : InputMethodService() {
         if (selectedCandidateIndex >= 0) {
             selectedCandidateIndex = -1
         }
-        val eventList = KeyEventMapper.charToKeyEventDataList(char, false)
+        val romaji = TextTransformUtils.hiraganaToRomaji(char)
+        val eventList = KeyEventMapper.charToKeyEventDataList(romaji, false)
         serviceScope.launch {
             for (eventData in eventList) {
                 val res = engine.processKeyAsync(
@@ -1158,17 +1165,24 @@ class KarukanInputMethodService : InputMethodService() {
             val lastChar = currentPreedit.last().toString()
             val toggled = NikoKeyboardLayout.toggleChar(lastChar)
             if (lastChar != toggled) {
-                currentPreedit = currentPreedit.dropLast(1) + toggled
-                currentInputConnection?.setComposingText(currentPreedit, 1)
-                if (!settings.isLiveConversionEnabled && ::composingTextView.isInitialized) {
-                    composingTextView.text = getStatusText(currentPreedit)
-                }
-                if (settings.isLiveConversionEnabled) {
-                    triggerLiveConversion(currentPreedit)
-                } else if (settings.isShowPhysicalKeyboardSuggestCandidatesEnabled) {
-                    triggerSuggestFetch(currentPreedit)
-                } else {
-                    clearCandidateBar()
+                val oldRomaji = TextTransformUtils.hiraganaToRomaji(lastChar)
+                val newRomaji = TextTransformUtils.hiraganaToRomaji(toggled)
+                serviceScope.launch {
+                    repeat(oldRomaji.length) {
+                        engine.processKeyAsync(XkbKeysym.BACKSPACE)
+                    }
+                    val eventList = KeyEventMapper.charToKeyEventDataList(newRomaji, false)
+                    for (eventData in eventList) {
+                        val res = engine.processKeyAsync(
+                            keysym = eventData.keysym,
+                            shift = eventData.shift,
+                            ctrl = eventData.ctrl,
+                            alt = eventData.alt,
+                            superKey = eventData.superKey,
+                            isPress = true
+                        )
+                        handleIpcResponse(res)
+                    }
                 }
             }
         }
