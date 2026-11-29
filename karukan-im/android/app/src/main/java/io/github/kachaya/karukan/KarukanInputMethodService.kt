@@ -853,15 +853,14 @@ class KarukanInputMethodService : InputMethodService() {
             }
         }
 
-        if (keyCode == KeyEvent.KEYCODE_ENTER) {
+        if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+            triggerKeyFeedback()
             if (::karukanInputView.isInitialized && karukanInputView.isEmojiPaletteVisible) {
                 karukanInputView.commitSelectedEmoji()
                 return true
             }
-            if (selectedCandidateIndex >= 0 && selectedCandidateIndex in currentCandidates.indices) {
-                onCommitKey()
-                return true
-            }
+            onCommitKey()
+            return true
         }
 
         val isNikoMode = (currentEffectiveKeyboardLayout ?: getEffectiveKeyboardLayout()) == "niko"
