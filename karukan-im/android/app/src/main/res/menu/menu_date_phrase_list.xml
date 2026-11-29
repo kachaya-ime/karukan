@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/action_common_formats"
+        android:title="共通フォーマットの設定"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_reset_defaults"
+        android:title="初期状態に復元"
+        app:showAsAction="never" />
+
+</menu>

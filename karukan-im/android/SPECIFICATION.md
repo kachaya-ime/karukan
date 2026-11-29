@@ -11,7 +11,10 @@
   - `compileSdk`: 37
   - `targetSdk`: 37
   - `minSdk`: 29
-- **言語・ツール**: Kotlin 1.9+, Android Gradle Plugin 8.x, Rust (NDK aarch64-linux-android ターゲット)
+- **言語・ツール・ビルド環境**:
+  - **Rust 開発ツール群**: `rustc` (1.75+), `cargo`, `rustup`, `aarch64-linux-android` クロスコンパイルターゲット
+  - **Android / Java 開発ツール群**: Kotlin 1.9+, Android Gradle Plugin 8.x, JDK 17, Android SDK (API 35/37), Android NDK (r25+)
+  - **シェル / スクリプト環境**: PowerShell (`build.ps1` 経由での Rust NDK 自動クロスコンパイル)、`gradlew.bat`、Android Studio 統合ビルド対応
 
 ---
 
@@ -74,9 +77,9 @@ Karukan IME は、多様な入力デバイスおよびユーザーの好みに�
 - **ユーザー辞書・追加辞書**: TSV 形式によるエントリの追加・編集・削除 (`UserDictFileManager`)。プリセット辞書の動的切り替え。
 
 ### 4.2. 学習履歴システム
-- 確定された変換候補（読みと表記のペア）を自動学習 (`nativeRecordLearning`)。
-- 学習エントリの削除 (`nativeRemoveLearning` または `Ctrl+Backspace` / `Ctrl+Delete`)。
-- 学習データの TSV 形式によるインポート (`nativeLoadLearning`) およびエクスポート (`nativeSaveLearning`)。
+- 確定された変換候補（読みと表記のペア）を自動学習 (`engine.recordLearning`)。
+- 学習エントリの削除 (`removeLearningEntry` または `Ctrl+Backspace` / `Ctrl+Delete`)。
+- 学習データの TSV 形式によるインポート/エクスポートおよびバックアップ・復元。
 
 ### 4.3. カスタマイズ設定
 - **AIペルソナ管理**: キャラクターや応答スタイルの切り替え (`PersonaListActivity`)。
@@ -87,27 +90,22 @@ Karukan IME は、多様な入力デバイスおよびユーザーの好みに�
 
 ## 5. JNI インターフェース仕様一覧
 
-Kotlin 側の `KarukanEngine.kt` と Rust 側の `src/lib.rs` 間で定義される Native 関数群の仕様:
+Kotlin 側の `KarukanEngine.kt` と Rust 側の `app/src/main/cpp/src/lib.rs` 間で定義される キー駆動型 IPC Native 関数群の仕様:
 
-| JNI関数名 (`src/lib.rs`) | 入力パラメータ (Kotlin) | 戻り値 / 出力 | 概要 |
+| JNI関数名 (`cpp/src/lib.rs`) | 入力パラメータ (Kotlin) | 戻り値 / 出力 | 概要 |
 |---|---|---|---|
-| `nativeInit` | modelPath, tokenizerPath | boolean | GGUF モデルのロード・初期化 |
-| `nativeLoadSystemDict` | dictPath | boolean | システム辞書のロード |
-| `nativeLoadUserDicts` | pathsArray | boolean | ユーザー辞書のロード |
-| `nativeUpdateEngineConfig` | settingsBundle | void | 推論パラメータ・スタイル設定の一括更新 |
-| `nativeConvert` | query, maxCandidates, context, queryId, sourceFilter | Candidate[] | かな漢字変換候補の生成 |
-| `nativeCancelQuery` | queryId | void | 実行中クエリのキャンセル |
-| `nativeResetEngine` | none | void | エンジンのリセット |
-| `nativeRecordLearning` | reading, surface | boolean | 学習履歴の記録 |
-| `nativeRemoveLearning` | reading, surface | boolean | 学習履歴の削除 |
-| `nativeSaveLearning` | outputStream | boolean | 学習履歴のTSVエクスポート |
-| `nativeLoadLearning` | inputStream | boolean | 学習履歴のTSVインポート |
-| `nativeClearLearning` | none | void | 学習キャッシュのクリア |
-| `nativeRomajiToHiragana` | query | String | ローマ字→ひらがな変換 |
-| `nativeRomajiToHiraganaFlush` | query | String | ローマ字→ひらがな変換フラッシュ |
-| `nativeToHankakuKatakana` | input | String | 半角カタカナ変換 |
-| `nativeToZenkakuAlphanumeric` | input | String | 全角英数変換 |
-| `nativeSetDateConfigJson` | jsonString | void | 日付設定の伝達 |
+| `nativeInit` | modelPath, tokenizerPath | boolean | GGUF モデルおよび Tokenizer のロード・初期化 |
+| `nativeLoadSystemDict` | dictPath, listener | boolean | システム辞書のロード |
+| `nativeLoadUserDicts` | dictDirPath, listener | boolean | ユーザー辞書のロード |
+| `nativeProcessRequest` | requestJson | IpcResponse | IPC リクエスト (`IpcRequest` JSON) の送信・実行 |
+| `nativeProcessKey` | keysym, shift, ctrl, alt, superKey, isPress | IpcResponse | キーイベントの送信および `IpcAction` 群の取得 |
+| `nativeCommit` | none | IpcResponse | エンジン内未確定入力の確定およびコミットアクション取得 |
+| `nativeResetEngine` | none | void | エンジン状態のリセット |
+| `nativeSetSurroundingContext` | left, right | void | カーソル前後のコンテキストテキストの設定 |
+| `nativeSaveLearning` | none | void | 学習履歴データのディスク永続化保存 |
+| `nativeUpdateEngineConfig` | settingsJson | void | 推論パラメータ・スタイル設定の一括更新 |
+| `nativeGetModelName` | none | String | ロード中のモデル名取得 |
+| `nativeSetDateConfigJson` | jsonString | void | 日付・時刻フレーズ設定 JSON の伝達 |
 
 ---
 

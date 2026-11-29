@@ -5,10 +5,242 @@ import android.graphics.Paint
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.Executors
+import java.util.zip.GZIPInputStream
+
+/**
+ * Karukan IME のアセットファイル (GGUFモデル、Tokenizer、システム辞書 dict.tgz 等)
+ * の非同期展開・準備を行うヘルパーオブジェクトです。
+ */
+object EngineAssetPreparer {
+
+    private const val TAG = "EngineAssetPreparer"
+    private const val SYSTEM_DICT_TGZ_NAME = "dict.tgz"
+    private const val SYSTEM_DICT_FILE_NAME = "dict.bin"
+    private const val USER_DICTS_DIR = "user_dicts"
+
+    private val assetCopyLock = Any()
+
+    @JvmStatic
+    @JvmOverloads
+    fun prepareSystemDictAsset(
+        context: Context,
+        forceOverwrite: Boolean = false,
+        onProgress: ((progressText: String, percent: Int) -> Unit)? = null
+    ): String? {
+        val targetFile = File(context.filesDir, SYSTEM_DICT_FILE_NAME)
+        if (!forceOverwrite && targetFile.exists() && targetFile.length() > 0) {
+            return targetFile.absolutePath
+        }
+
+        synchronized(assetCopyLock) {
+            if (!forceOverwrite && targetFile.exists() && targetFile.length() > 0) {
+                return targetFile.absolutePath
+            }
+
+            return try {
+                val assetList = context.assets.list("") ?: emptyArray()
+                if (assetList.contains(SYSTEM_DICT_TGZ_NAME)) {
+                    extractTarGzAsset(context, SYSTEM_DICT_TGZ_NAME, context.filesDir, onProgress)
+                } else if (assetList.contains(SYSTEM_DICT_FILE_NAME)) {
+                    prepareAssetFile(context, SYSTEM_DICT_FILE_NAME)
+                }
+                if (targetFile.exists() && targetFile.length() > 0) targetFile.absolutePath else null
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to prepare system dict asset", e)
+                null
+            }
+        }
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun prepareAssetFile(
+        context: Context,
+        fileName: String,
+        onProgress: ((progressText: String, percent: Int) -> Unit)? = null
+    ): String? {
+        val targetFile = File(context.filesDir, fileName)
+        if (targetFile.exists() && targetFile.length() > 0) {
+            return targetFile.absolutePath
+        }
+
+        synchronized(assetCopyLock) {
+            if (targetFile.exists() && targetFile.length() > 0) {
+                return targetFile.absolutePath
+            }
+
+            val tempFile = File(context.filesDir, "$fileName.tmp")
+            return try {
+                val totalSize = try {
+                    context.assets.openFd(fileName).use { it.length }
+                } catch (_: Exception) {
+                    try {
+                        context.assets.open(fileName).use { it.available().toLong() }
+                    } catch (_: Exception) {
+                        -1L
+                    }
+                }
+
+                context.assets.open(fileName).use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        copyStreamWithProgress(
+                            input = input,
+                            output = output,
+                            totalBytes = totalSize,
+                            label = "コピー中 ($fileName)",
+                            onProgress = onProgress
+                        )
+                    }
+                }
+                if (tempFile.renameTo(targetFile)) {
+                    targetFile.absolutePath
+                } else if (targetFile.exists() && targetFile.length() > 0) {
+                    targetFile.absolutePath
+                } else {
+                    null
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to prepare asset file: $fileName", e)
+                if (tempFile.exists()) tempFile.delete()
+                if (targetFile.exists() && targetFile.length() == 0L) targetFile.delete()
+                null
+            }
+        }
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun prepareUserDictAssets(
+        context: Context,
+        forceOverwrite: Boolean = false,
+        onProgress: ((progressText: String, percent: Int) -> Unit)? = null
+    ) {
+        val userDictDir = File(context.filesDir, USER_DICTS_DIR)
+        if (!userDictDir.exists()) {
+            userDictDir.mkdirs()
+        }
+
+        try {
+            val list = context.assets.list(USER_DICTS_DIR) ?: emptyArray()
+            for (fileName in list) {
+                val assetPath = "$USER_DICTS_DIR/$fileName"
+                val isTgz = fileName.endsWith(".tgz") || fileName.endsWith(".tar.gz")
+                val isGzip = fileName.endsWith(".gz") && !isTgz
+
+                if (isTgz) {
+                    val targetFileName = "dict.bin"
+                    val targetFile = File(userDictDir, targetFileName)
+                    val disabledFile = File(userDictDir, "$targetFileName.disabled")
+
+                    if (!forceOverwrite && ((targetFile.exists() && targetFile.length() > 0) || disabledFile.exists())) {
+                        continue
+                    }
+
+                    try {
+                        extractTarGzAsset(context, assetPath, userDictDir, onProgress)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to extract tgz user dict asset $fileName", e)
+                    }
+                } else {
+                    val targetFileName = if (isGzip) fileName.removeSuffix(".gz") else fileName
+                    val targetFile = File(userDictDir, targetFileName)
+                    val disabledFile = File(userDictDir, "$targetFileName.disabled")
+
+                    if (!forceOverwrite && ((targetFile.exists() && targetFile.length() > 0) || disabledFile.exists())) {
+                        continue
+                    }
+
+                    try {
+                        context.assets.open(assetPath).use { rawInput ->
+                            val input = if (isGzip) GZIPInputStream(rawInput) else rawInput
+                            FileOutputStream(targetFile).use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to copy user dict asset $fileName", e)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "No user_dicts in assets or error listing user dict assets: ${e.message}")
+        }
+    }
+
+    private fun extractTarGzAsset(
+        context: Context,
+        assetPath: String,
+        targetDir: File,
+        onProgress: ((progressText: String, percent: Int) -> Unit)? = null
+    ) {
+        context.assets.open(assetPath).use { rawIn ->
+            GZIPInputStream(rawIn).use { gzipIn ->
+                TarArchiveInputStream(gzipIn).use { tarIn ->
+                    var entry = tarIn.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val fileName = File(entry.name).name
+                            if (fileName == "dict.bin") {
+                                val outputFile = File(targetDir, fileName)
+                                val tempFile = File(targetDir, "$fileName.tmp")
+                                try {
+                                    val totalSize = entry.size
+                                    FileOutputStream(tempFile).use { output ->
+                                        copyStreamWithProgress(tarIn, output, totalSize, "展開中", onProgress)
+                                    }
+                                    if (outputFile.exists()) outputFile.delete()
+                                    tempFile.renameTo(outputFile)
+                                } catch (e: Exception) {
+                                    if (tempFile.exists()) tempFile.delete()
+                                    throw e
+                                }
+                            }
+                        }
+                        entry = tarIn.nextEntry
+                    }
+                }
+            }
+        }
+    }
+
+    private fun copyStreamWithProgress(
+        input: InputStream,
+        output: FileOutputStream,
+        totalBytes: Long,
+        label: String = "展開中",
+        onProgress: ((progressText: String, percent: Int) -> Unit)? = null
+    ) {
+        val buffer = ByteArray(65536)
+        var written = 0L
+        var lastReportTime = 0L
+
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            output.write(buffer, 0, read)
+            written += read
+
+            val now = System.currentTimeMillis()
+            if (now - lastReportTime > 100 || (totalBytes > 0 && written == totalBytes)) {
+                lastReportTime = now
+                if (totalBytes > 0) {
+                    val percent = ((written * 100) / totalBytes).toInt().coerceIn(0, 95)
+                    val text = "$label: ${DictUtils.formatFileSize(written)} / ${DictUtils.formatFileSize(totalBytes)} (${percent}%)"
+                    onProgress?.invoke(text, percent)
+                }
+            }
+        }
+    }
+}
 
 // -------------------------------------------------------------------------------------------------
 // Region: Data Structures & Callbacks
@@ -35,13 +267,115 @@ data class DictEntryItem(
     val comment: String = ""
 )
 
-
 fun interface DictLoadProgressListener {
     fun onProgress(message: String, percent: Int)
 }
 
+// -------------------------------------------------------------------------------------------------
+// Region: IPC Data Models
+// -------------------------------------------------------------------------------------------------
+
+data class IpcPreeditAttribute(
+    val start: Int,
+    val end: Int,
+    val attrType: String
+)
+
+data class IpcCandidate(
+    val text: String,
+    val reading: String? = null,
+    val description: String? = null
+)
+
+sealed class IpcAction {
+    data class UpdatePreedit(
+        val text: String,
+        val caret: Int,
+        val attributes: List<IpcPreeditAttribute>
+    ) : IpcAction()
+
+    data class ShowCandidates(
+        val candidates: List<IpcCandidate>,
+        val cursor: Int
+    ) : IpcAction()
+
+    object HideCandidates : IpcAction()
+    data class Commit(val text: String) : IpcAction()
+    data class UpdateAuxText(val text: String) : IpcAction()
+    object HideAuxText : IpcAction()
+}
+
+sealed class IpcResponse {
+    data class Ack(
+        val isEmpty: Boolean,
+        val preeditText: String
+    ) : IpcResponse()
+
+    data class EngineResult(
+        val consumed: Boolean,
+        val actions: List<IpcAction>,
+        val isEmpty: Boolean,
+        val preeditText: String
+    ) : IpcResponse()
+
+    data class Error(val message: String) : IpcResponse()
+}
+
+sealed class IpcRequest {
+    object Init : IpcRequest()
+    data class ProcessKey(
+        val keysym: Int,
+        val modifiers: IpcKeyModifiers = IpcKeyModifiers(),
+        val isPress: Boolean = true
+    ) : IpcRequest()
+    object Commit : IpcRequest()
+    object Reset : IpcRequest()
+    data class SetSurroundingContext(
+        val left: String,
+        val right: String
+    ) : IpcRequest()
+    object SaveLearning : IpcRequest()
+    object ReloadSettings : IpcRequest()
+    object ReloadLearning : IpcRequest()
+    object Shutdown : IpcRequest()
+
+    fun toJson(): String {
+        val obj = JSONObject()
+        when (this) {
+            Init -> obj.put("Init", JSONObject.NULL)
+            is ProcessKey -> {
+                val pk = JSONObject().apply {
+                    put("keysym", keysym)
+                    put("modifiers", JSONObject().apply {
+                        put("shift_key", modifiers.shiftKey)
+                        put("control_key", modifiers.controlKey)
+                        put("alt_key", modifiers.altKey)
+                        put("super_key", modifiers.superKey)
+                    })
+                    put("is_press", isPress)
+                }
+                obj.put("ProcessKey", pk)
+            }
+            Commit -> obj.put("Commit", JSONObject.NULL)
+            Reset -> obj.put("Reset", JSONObject.NULL)
+            is SetSurroundingContext -> {
+                val sc = JSONObject().apply {
+                    put("left", left)
+                    put("right", right)
+                }
+                obj.put("SetSurroundingContext", sc)
+            }
+            SaveLearning -> obj.put("SaveLearning", JSONObject.NULL)
+            ReloadSettings -> obj.put("ReloadSettings", JSONObject.NULL)
+            ReloadLearning -> obj.put("ReloadLearning", JSONObject.NULL)
+            Shutdown -> obj.put("Shutdown", JSONObject.NULL)
+        }
+        return obj.toString()
+    }
+}
+
 /**
- * karukan AI かな漢字変換エンジンの JNI ブリッジクラス
+ * karukan AI かな漢字変換エンジンの JNI IPC ブリッジクラス
  */
 class KarukanEngine(private val context: Context) {
 
@@ -62,10 +396,6 @@ class KarukanEngine(private val context: Context) {
         private const val LEARNING_HISTORY_FILE = "learning_history.txt"
 
         private val globalModelLock = Any()
-
-        // -----------------------------------------------------------------------------------------
-        // Region: Asset & Dictionary File Preparation Delegation
-        // -----------------------------------------------------------------------------------------
 
         @JvmStatic
         @JvmOverloads
@@ -115,6 +445,8 @@ class KarukanEngine(private val context: Context) {
                 else -> maxOf(1, processors - 1)
             }
         }
+
+
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -205,8 +537,15 @@ class KarukanEngine(private val context: Context) {
                             }
                             report("ユーザー辞書ロード中...", 90)
                             loadUserDicts { progressText, subPercent ->
-                                val overall = 90 + (subPercent * 10 / 100)
+                                val overall = 90 + (subPercent * 5 / 100)
                                 report(progressText, overall)
+                            }
+                            report("エンジンウォームアップ中...", 95)
+                            try {
+                                nativeProcessKey(keysym = 0x0061, shift = false, ctrl = false, alt = false, superKey = false, isPress = true)
+                                nativeResetEngine()
+                            } catch (e: Throwable) {
+                                Log.w(TAG, "Engine warmup failed", e)
                             }
                             isPreparing = false
                             report("準備完了", 100)
@@ -266,6 +605,135 @@ class KarukanEngine(private val context: Context) {
         return File(getUserDictDir(), LEARNING_HISTORY_FILE)
     }
 
+    fun getLearningEntries(): List<LearningItem> {
+        synchronized(learningLock) {
+            if (learningCache == null) {
+                learningCache = loadLearningEntriesFromFile().toMutableList()
+            }
+            return learningCache!!.toList()
+        }
+    }
+
+    private fun loadLearningEntriesFromFile(): List<LearningItem> {
+        val file = getLearningHistoryFile()
+        if (!file.exists()) return emptyList()
+
+        val list = mutableListOf<LearningItem>()
+        try {
+            file.forEachLine(Charsets.UTF_8) { line ->
+                val trimmed = line.trim()
+                if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                    val parts = trimmed.split("\t")
+                    if (parts.size >= 2) {
+                        val reading = parts[0].trim()
+                        val surface = parts[1].trim()
+                        val count = if (parts.size >= 3) parts[2].trim().toIntOrNull() ?: 1 else 1
+                        val timestamp = if (parts.size >= 4) parts[3].trim().toLongOrNull() ?: 0L else 0L
+                        if (reading.isNotEmpty() && surface.isNotEmpty()) {
+                            list.add(LearningItem(reading, surface, count, timestamp))
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error reading learning entries from file", e)
+        }
+        return list
+    }
+
+    private fun saveLearningEntriesToFile(entries: List<LearningItem>) {
+        val file = getLearningHistoryFile()
+        try {
+            file.printWriter(Charsets.UTF_8).use { writer ->
+                writer.println("# karukan 学習履歴データ (TSV形式)")
+                for (item in entries) {
+                    writer.println("${item.reading}\t${item.surface}\t${item.count}\t${item.timestamp}")
+                }
+            }
+            saveLearning()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error writing learning entries to file", e)
+        }
+    }
+
+    fun removeLearningEntry(reading: String, surface: String) {
+        val r = reading.trim()
+        val s = surface.trim()
+        synchronized(learningLock) {
+            val list = getLearningEntries().toMutableList()
+            list.removeAll { it.reading == r && it.surface == s }
+            learningCache = list
+            fileIoExecutor.execute {
+                saveLearningEntriesToFile(list)
+            }
+        }
+    }
+
+    fun recordLearning(reading: String, surface: String) {
+        val r = reading.trim()
+        val s = surface.trim()
+        if (r.isEmpty() || s.isEmpty()) return
+        synchronized(learningLock) {
+            val list = getLearningEntries().toMutableList()
+            val index = list.indexOfFirst { it.reading == r && it.surface == s }
+            if (index >= 0) {
+                val existing = list.removeAt(index)
+                list.add(0, LearningItem(r, s, existing.count + 1, System.currentTimeMillis()))
+            } else {
+                list.add(0, LearningItem(r, s, 1, System.currentTimeMillis()))
+            }
+            learningCache = list
+            fileIoExecutor.execute {
+                saveLearningEntriesToFile(list)
+            }
+        }
+    }
+
+    fun clearLearning() {
+        synchronized(learningLock) {
+            learningCache = mutableListOf()
+            fileIoExecutor.execute {
+                try {
+                    val file = getLearningHistoryFile()
+                    if (file.exists()) {
+                        file.delete()
+                    }
+                    saveLearning()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error deleting learning history file", e)
+                }
+            }
+        }
+    }
+
+    fun backupLearningToStream(outputStream: OutputStream) {
+        val sourceFile = getLearningHistoryFile()
+        if (sourceFile.exists()) {
+            sourceFile.inputStream().use { input ->
+                input.copyTo(outputStream)
+            }
+        } else {
+            outputStream.write("# karukan 学習履歴データ (TSV形式)\n".toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    fun restoreLearningFromStream(inputStream: InputStream): Boolean {
+        return try {
+            val destFile = getLearningHistoryFile()
+            destFile.outputStream().use { output ->
+                inputStream.copyTo(output)
+            }
+            synchronized(learningLock) {
+                learningCache = null
+            }
+            saveLearning()
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Error restoring learning history stream", e)
+            false
+        }
+    }
+
     fun loadUserDicts(onProgress: ((progressText: String, percent: Int) -> Unit)? = null) {
         if (!isLibraryLoaded) return
         try {
@@ -278,15 +746,6 @@ class KarukanEngine(private val context: Context) {
                 onProgress?.invoke(message, totalPercent)
             }
             nativeLoadUserDicts(dir.absolutePath, nativeListener)
-
-            val learningFile = getLearningHistoryFile()
-            if (learningFile.exists()) {
-                nativeLoadLearning(learningFile.absolutePath)
-            }
-
-            synchronized(learningLock) {
-                learningCache = null
-            }
 
             onProgress?.invoke("ロード完了", 100)
         } catch (e: Throwable) {
@@ -341,71 +800,54 @@ class KarukanEngine(private val context: Context) {
         }
 
     // ---------------------------------------------------------------------------------------------
-    // Region: Conversion & Processing APIs
+    // Region: IPC Native Operations & Methods
     // ---------------------------------------------------------------------------------------------
 
-    fun hiraganaToKatakana(hiragana: String): String {
-        if (hiragana.isEmpty()) return hiragana
-        val sb = StringBuilder(hiragana.length)
-        for (c in hiragana) {
-            if (c in '\u3041'..'\u3096' || c in '\u309D'..'\u309E') {
-                sb.append((c.code + 0x60).toChar())
-            } else {
-                sb.append(c)
-            }
-        }
-        return sb.toString()
-    }
-
-    fun romajiToHiragana(query: String): String {
-        if (query.isEmpty() || !isLibraryLoaded) return query
+    fun processKey(
+        keysym: Int,
+        shift: Boolean = false,
+        ctrl: Boolean = false,
+        alt: Boolean = false,
+        superKey: Boolean = false,
+        isPress: Boolean = true
+    ): IpcResponse {
+        if (!isLibraryLoaded || !isLoaded) return IpcResponse.Error("Engine not ready")
         return try {
-            nativeRomajiToHiragana(query)
+            nativeProcessKey(keysym, shift, ctrl, alt, superKey, isPress)
         } catch (e: Throwable) {
-            Log.e(TAG, "Error converting romaji: $query", e)
-            query
+            Log.e(TAG, "Error in processKey: keysym=0x${keysym.toString(16)}", e)
+            IpcResponse.Error(e.message ?: "Native error")
         }
     }
 
-    fun romajiToHiraganaFlush(query: String): String {
-        if (query.isEmpty() || !isLibraryLoaded) return query
+    suspend fun processKeyAsync(
+        keysym: Int,
+        shift: Boolean = false,
+        ctrl: Boolean = false,
+        alt: Boolean = false,
+        superKey: Boolean = false,
+        isPress: Boolean = true
+    ): IpcResponse = withContext(Dispatchers.Default) {
+        processKey(keysym, shift, ctrl, alt, superKey, isPress)
+    }
+
+    fun processRequest(request: IpcRequest): IpcResponse {
+        if (!isLibraryLoaded || !isLoaded) return IpcResponse.Error("Engine not ready")
         return try {
-            nativeRomajiToHiraganaFlush(query)
+            nativeProcessRequest(request.toJson())
         } catch (e: Throwable) {
-            Log.e(TAG, "Error flushing romaji: $query", e)
-            query
+            Log.e(TAG, "Error in processRequest", e)
+            IpcResponse.Error(e.message ?: "Native error")
         }
     }
 
-    fun convert(
-        query: String,
-        maxCandidates: Int = 9,
-        context: String = "",
-        queryId: Long = 0,
-        sourceFilter: Int = 0
-    ): List<String> {
-        if (query.isBlank() || !isLibraryLoaded || !isLoaded) return listOf(query)
-
+    fun commit(): IpcResponse {
+        if (!isLibraryLoaded || !isLoaded) return IpcResponse.Error("Engine not ready")
         return try {
-            val joinedCandidates = nativeConvert(query, maxCandidates, context, queryId, sourceFilter)
-            if (joinedCandidates.isNotEmpty()) {
-                joinedCandidates.split("\t")
-            } else {
-                listOf(query)
-            }
+            nativeCommit()
         } catch (e: Throwable) {
-            Log.e(TAG, "Error converting query: $query, queryId: $queryId", e)
-            listOf(query)
-        }
-    }
-
-
-    fun cancelQuery(queryId: Long) {
-        if (!isLibraryLoaded || queryId <= 0) return
-        try {
-            nativeCancelQuery(queryId)
-        } catch (e: Throwable) {
-            Log.e(TAG, "Error cancelling query: $queryId", e)
+            Log.e(TAG, "Error in commit", e)
+            IpcResponse.Error(e.message ?: "Native error")
         }
     }
 
@@ -418,194 +860,61 @@ class KarukanEngine(private val context: Context) {
         }
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Region: Learning History Persistence
-    // ---------------------------------------------------------------------------------------------
-
-    fun getLearningEntries(): List<LearningItem> {
-        synchronized(learningLock) {
-            if (learningCache == null) {
-                learningCache = loadLearningEntriesFromFile().toMutableList()
-            }
-            return learningCache!!.toList()
-        }
-    }
-
-    private fun loadLearningEntriesFromFile(): List<LearningItem> {
-        val file = getLearningHistoryFile()
-        if (!file.exists()) return emptyList()
-
-        val list = mutableListOf<LearningItem>()
+    fun setSurroundingContext(left: String, right: String) {
+        if (!isLibraryLoaded) return
         try {
-            file.forEachLine(Charsets.UTF_8) { line ->
-                val trimmed = line.trim()
-                if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
-                    val parts = trimmed.split("\t")
-                    if (parts.size >= 2) {
-                        val reading = parts[0].trim()
-                        val surface = parts[1].trim()
-                        val count = if (parts.size >= 3) parts[2].trim().toIntOrNull() ?: 1 else 1
-                        val timestamp = if (parts.size >= 4) parts[3].trim().toLongOrNull() ?: 0L else 0L
-                        if (reading.isNotEmpty() && surface.isNotEmpty()) {
-                            list.add(LearningItem(reading, surface, count, timestamp))
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error reading learning entries from file", e)
-        }
-        return list
-    }
-
-    fun removeLearningEntry(reading: String, surface: String) {
-        val r = reading.trim()
-        val s = surface.trim()
-
-        if (isLibraryLoaded && isLoaded) {
-            try {
-                nativeRemoveLearning(r, s)
-            } catch (e: Throwable) {
-                Log.e(TAG, "Error removing native learning entry: $r -> $s", e)
-            }
-        }
-
-        synchronized(learningLock) {
-            learningCache?.removeAll { it.reading == r && it.surface == s }
-        }
-
-        fileIoExecutor.execute {
-            if (isLibraryLoaded && isLoaded) {
-                nativeSaveLearning(getLearningHistoryFile().absolutePath)
-            }
+            nativeSetSurroundingContext(left, right)
+        } catch (e: Throwable) {
+            Log.e(TAG, "Error setting surrounding context", e)
         }
     }
 
-    fun recordLearning(reading: String, surface: String) {
-        val r = reading.trim()
-        val s = surface.trim()
-        if (r.isEmpty() || s.isEmpty()) return
-
-        if (isLibraryLoaded && isLoaded) {
-            try {
-                nativeRecordLearning(r, s)
-            } catch (e: Throwable) {
-                Log.e(TAG, "Error recording learning: $r -> $s", e)
-            }
-        }
-
-        synchronized(learningLock) {
-            if (learningCache == null) {
-                learningCache = loadLearningEntriesFromFile().toMutableList()
-            }
-            val cache = learningCache!!
-            val index = cache.indexOfFirst { it.reading == r && it.surface == s }
-            if (index >= 0) {
-                val existing = cache.removeAt(index)
-                cache.add(0, LearningItem(r, s, existing.count + 1))
-            } else {
-                cache.add(0, LearningItem(r, s, 1))
-            }
-        }
-
-        fileIoExecutor.execute {
-            if (isLibraryLoaded && isLoaded) {
-                nativeSaveLearning(getLearningHistoryFile().absolutePath)
-            }
-        }
-    }
-
-    fun clearLearning() {
-        if (isLibraryLoaded && isLoaded) {
-            try {
-                nativeClearLearning()
-            } catch (e: Throwable) {
-                Log.e(TAG, "Error clearing learning cache", e)
-            }
-        }
-
-        synchronized(learningLock) {
-            learningCache = mutableListOf()
-        }
-
-        fileIoExecutor.execute {
-            try {
-                val file = getLearningHistoryFile()
-                if (file.exists()) {
-                    file.delete()
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error deleting learning history file", e)
-            }
-        }
-    }
-
-    fun backupLearningToStream(outputStream: OutputStream) {
-        val sourceFile = getLearningHistoryFile()
-        if (sourceFile.exists()) {
-            sourceFile.inputStream().use { input ->
-                input.copyTo(outputStream)
-            }
-        } else {
-            outputStream.write("# karukan 学習履歴データ (TSV形式)\n".toByteArray(Charsets.UTF_8))
-        }
-    }
-
-    fun restoreLearningFromStream(inputStream: InputStream): Boolean {
+    fun saveLearning() {
+        if (!isLibraryLoaded) return
         try {
-            val destFile = getLearningHistoryFile()
-            destFile.outputStream().use { output ->
-                inputStream.copyTo(output)
-            }
-
-            if (isLibraryLoaded && isLoaded) {
-                nativeLoadLearning(destFile.absolutePath)
-            }
-
-            synchronized(learningLock) {
-                learningCache = null
-            }
-            return true
-        } catch (e: Exception) {
-            Log.e(TAG, "Error restoring learning history stream", e)
-            return false
+            nativeSaveLearning()
+        } catch (e: Throwable) {
+            Log.e(TAG, "Error saving learning", e)
         }
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Region: Emoji Categories & Utilities
-    // ---------------------------------------------------------------------------------------------
+    fun getModelName(): String {
+        if (!isLibraryLoaded) return ""
+        return try {
+            nativeGetModelName()
+        } catch (e: Throwable) {
+            ""
+        }
+    }
 
-    @Volatile
-    private var cachedEmojiCategories: Map<String, List<String>>? = null
+    fun toHankakuKatakana(input: String): String =
+        TextTransformUtils.toHankakuKatakanaFallback(input)
+
+    fun toZenkakuAlphanumeric(input: String): String =
+        TextTransformUtils.toZenkakuAlphanumericFallback(input)
 
     fun getEmojiCategories(): Map<String, List<String>> {
-        cachedEmojiCategories?.let { return it }
-        synchronized(this) {
-            cachedEmojiCategories?.let { return it }
-            val categories = LinkedHashMap<String, List<String>>()
-            val paint = Paint()
-            try {
-                context.assets.open("emoji_categories.txt").bufferedReader(Charsets.UTF_8).useLines { lines ->
-                    for (line in lines) {
-                        val parts = line.split("=", limit = 2)
-                        if (parts.size == 2) {
-                            val name = parts[0].trim()
-                            val emojis = parts[1].split(",")
-                                .map { it.trim() }
-                                .filter { it.isNotEmpty() && paint.hasGlyph(it) }
-                            if (emojis.isNotEmpty()) {
-                                categories[name] = emojis
-                            }
+        val categories = LinkedHashMap<String, List<String>>()
+        val paint = Paint()
+        try {
+            context.assets.open("emoji_categories.txt").bufferedReader(Charsets.UTF_8).useLines { lines ->
+                for (line in lines) {
+                    val parts = line.split("=", limit = 2)
+                    if (parts.size == 2) {
+                        val name = parts[0].trim()
+                        val emojis = parts[1].split(",")
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() && paint.hasGlyph(it) }
+                        if (emojis.isNotEmpty()) {
+                            categories[name] = emojis
                         }
                     }
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Error loading emoji categories from assets", e)
             }
-            cachedEmojiCategories = categories
-            return categories
+        } catch (e: Exception) {
+            Log.e(TAG, "Error loading emoji categories", e)
         }
+        return categories
     }
 
     fun calculateOptimalNThreads(): Int = Companion.calculateOptimalNThreads()
@@ -687,67 +996,34 @@ class KarukanEngine(private val context: Context) {
         isDateConversionEnabled: Boolean
     )
 
-    fun toHankakuKatakana(input: String): String {
-        if (!isLibraryLoaded || input.isEmpty()) return TextTransformUtils.toHankakuKatakanaFallback(input)
-        return try {
-            nativeToHankakuKatakana(input)
-        } catch (_: Throwable) {
-            TextTransformUtils.toHankakuKatakanaFallback(input)
-        }
-    }
-
-    fun toZenkakuAlphanumeric(input: String): String {
-        if (!isLibraryLoaded || input.isEmpty()) return TextTransformUtils.toZenkakuAlphanumericFallback(input)
-        return try {
-            nativeToZenkakuAlphanumeric(input)
-        } catch (_: Throwable) {
-            TextTransformUtils.toZenkakuAlphanumericFallback(input)
-        }
-    }
-
-    @Suppress("JniMissingFunction")
-    private external fun nativeToHankakuKatakana(input: String): String
-
-    @Suppress("JniMissingFunction")
-    private external fun nativeToZenkakuAlphanumeric(input: String): String
-
     @Suppress("JniMissingFunction")
     private external fun nativeSetDateConfigJson(json: String)
 
+    @Suppress("JniMissingFunction")
+    private external fun nativeProcessRequest(requestJson: String): IpcResponse
 
     @Suppress("JniMissingFunction")
-    private external fun nativeCancelQuery(queryId: Long)
+    private external fun nativeProcessKey(
+        keysym: Int,
+        shift: Boolean,
+        ctrl: Boolean,
+        alt: Boolean,
+        superKey: Boolean,
+        isPress: Boolean
+    ): IpcResponse
+
+    @Suppress("JniMissingFunction")
+    private external fun nativeGetModelName(): String
+
+    @Suppress("JniMissingFunction")
+    private external fun nativeCommit(): IpcResponse
 
     @Suppress("JniMissingFunction")
     private external fun nativeResetEngine()
 
     @Suppress("JniMissingFunction")
-    private external fun nativeConvert(
-        query: String,
-        maxCandidates: Int,
-        context: String,
-        queryId: Long,
-        sourceFilter: Int
-    ): String
+    private external fun nativeSetSurroundingContext(left: String, right: String)
 
     @Suppress("JniMissingFunction")
-    private external fun nativeRecordLearning(reading: String, surface: String)
-
-    @Suppress("JniMissingFunction")
-    private external fun nativeRemoveLearning(reading: String, surface: String): Boolean
-
-    @Suppress("JniMissingFunction")
-    private external fun nativeSaveLearning(filePath: String): Boolean
-
-    @Suppress("JniMissingFunction")
-    private external fun nativeLoadLearning(filePath: String): Boolean
-
-    @Suppress("JniMissingFunction")
-    private external fun nativeClearLearning()
-
-    @Suppress("JniMissingFunction")
-    private external fun nativeRomajiToHiragana(query: String): String
-
-    @Suppress("JniMissingFunction")
-    private external fun nativeRomajiToHiraganaFlush(query: String): String
+    private external fun nativeSaveLearning()
 }

@@ -1762,9 +1762,11 @@ dependencies = [
  "jni 0.21.1",
  "karukan-engine",
  "karukan-im",
+ "serde",
  "serde_json",
  "toml 0.8.23",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

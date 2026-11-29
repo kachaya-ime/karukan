@@ -621,7 +621,7 @@ class KarukanInputView @JvmOverloads constructor(
                 }
             )
 
-            if (::candidateFlowLayout.isInitialized) {
+            if (isCandidateExpanded && ::candidateFlowLayout.isInitialized) {
                 CandidateRenderer.render(
                     container = candidateFlowLayout,
                     candidates = candidates,
@@ -636,7 +636,7 @@ class KarukanInputView @JvmOverloads constructor(
                         listener?.onCandidateSelected(hiragana, cleanCand, i)
                     }
                 )
-                if (isCandidateExpanded && ::expandedScrollView.isInitialized) {
+                if (::expandedScrollView.isInitialized) {
                     scrollToSelectedCandidateVertical(expandedScrollView, candidateFlowLayout, selectedIndex)
                 }
             }

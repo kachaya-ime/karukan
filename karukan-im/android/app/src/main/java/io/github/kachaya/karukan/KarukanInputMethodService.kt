@@ -826,6 +826,22 @@ class KarukanInputMethodService : InputMethodService() {
             return true
         }
 
+        if (keyCode == KeyEvent.KEYCODE_DEL) {
+            triggerKeyFeedback()
+            if (event?.isCtrlPressed == true) {
+                onDeleteSelectedCandidate()
+            } else {
+                onBackspace()
+            }
+            return true
+        }
+
+        if (keyCode == KeyEvent.KEYCODE_FORWARD_DEL) {
+            triggerKeyFeedback()
+            onDeleteForward()
+            return true
+        }
+
         if (keyCode == KeyEvent.KEYCODE_SPACE) {
             if (event?.isCtrlPressed != true) {
                 if (event?.isShiftPressed == true) {
@@ -856,19 +872,14 @@ class KarukanInputMethodService : InputMethodService() {
             return true
         }
 
-        val action = KeyEventMapper.fromKeyEvent(keyCode, event, settings.physicalKeyboardLayout)
-
-        // 1. Android 固有の編集アクション (Ctrl+A/C/V/X/Z, 全選択, コピー, 画面UI切替等) を最優先でハンドリング
-        if (action != null && isAndroidSpecificAction(action)) {
-            if (executeKeyAction(action, isPhysicalKeyboard = true)) {
-                return true
-            }
-        }
-
-        // 3. Fallback: その他の標準アクション
-        if (action != null) {
-            if (executeKeyAction(action, isPhysicalKeyboard = true)) {
-                return true
+        val eventDataList = KeyEventMapper.toKeyEventDataList(keyCode, event, settings.physicalKeyboardLayout)
+        if (eventDataList.isNotEmpty()) {
+            val eventData = eventDataList.first()
+            val charStr = if (eventData.keysym in 32..126) eventData.keysym.toChar().toString() else ""
+            if (charStr.isNotEmpty()) {
+                if (executeKeyAction(KeyAction.InputChar(charStr, isShift = eventData.shift), isPhysicalKeyboard = true)) {
+                    return true
+                }
             }
         }
 
@@ -1004,8 +1015,65 @@ class KarukanInputMethodService : InputMethodService() {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Region: Keyboard Command Action Handlers
+    // Region: Keyboard Command Action Handlers & IPC Response Dispatcher
     // ---------------------------------------------------------------------------------------------
+
+    private fun handleIpcResponse(res: IpcResponse) {
+        when (res) {
+            is IpcResponse.EngineResult -> {
+                for (action in res.actions) {
+                    when (action) {
+                        is IpcAction.UpdatePreedit -> {
+                            currentPreedit = action.text
+                            if (action.text.isNotEmpty()) {
+                                currentInputConnection?.setComposingText(action.text, 1)
+                            } else {
+                                currentInputConnection?.setComposingText("", 1)
+                                currentInputConnection?.finishComposingText()
+                                clearCandidateBar()
+                            }
+                        }
+                        is IpcAction.ShowCandidates -> {
+                            val candidateList = action.candidates.map { c ->
+                                val desc = if (!c.description.isNullOrEmpty()) " (${c.description})" else ""
+                                c.text + desc
+                            }
+                            renderCandidates(currentPreedit, candidateList)
+                        }
+                        is IpcAction.HideCandidates -> {
+                            clearCandidateBar()
+                        }
+                        is IpcAction.Commit -> {
+                            currentInputConnection?.commitText(action.text, 1)
+                            currentPreedit = ""
+                            clearComposingState()
+                        }
+                        is IpcAction.UpdateAuxText -> {
+                            if (::composingTextView.isInitialized) {
+                                composingTextView.text = action.text
+                            }
+                        }
+                        is IpcAction.HideAuxText -> {
+                            if (::composingTextView.isInitialized) {
+                                composingTextView.text = ""
+                            }
+                        }
+                    }
+                }
+            }
+            is IpcResponse.Ack -> {
+                currentPreedit = res.preeditText
+                if (res.preeditText.isNotEmpty()) {
+                    currentInputConnection?.setComposingText(res.preeditText, 1)
+                } else if (res.isEmpty) {
+                    clearComposingState()
+                }
+            }
+            is IpcResponse.Error -> {
+                Log.e(TAG, "IPC Error: ${res.message}")
+            }
+        }
+    }
 
     private fun onKeyPress(key: String, isShift: Boolean = false) {
         if (isEnglishMode) {
@@ -1029,21 +1097,19 @@ class KarukanInputMethodService : InputMethodService() {
             selectedCandidateIndex = -1
         }
 
-        romajiBuffer += if (isShift) key.uppercase(Locale.getDefault()) else key.lowercase(Locale.getDefault())
-        val converted = engine.romajiToHiragana(romajiBuffer)
-        currentPreedit = converted
-        val displayPreedit = currentPreedit
-        currentLiveCandidate = null
-        currentInputConnection?.setComposingText(displayPreedit, 1)
-        if (!settings.isLiveConversionEnabled && ::composingTextView.isInitialized) {
-            composingTextView.text = getStatusText(displayPreedit)
-        }
-        if (settings.isLiveConversionEnabled) {
-            triggerLiveConversion(displayPreedit)
-        } else if (settings.isShowPhysicalKeyboardSuggestCandidatesEnabled) {
-            triggerSuggestFetch(displayPreedit)
-        } else {
-            clearCandidateBar()
+        val eventList = KeyEventMapper.charToKeyEventDataList(key, isShift)
+        serviceScope.launch {
+            for (eventData in eventList) {
+                val res = engine.processKeyAsync(
+                    keysym = eventData.keysym,
+                    shift = eventData.shift,
+                    ctrl = eventData.ctrl,
+                    alt = eventData.alt,
+                    superKey = eventData.superKey,
+                    isPress = true
+                )
+                handleIpcResponse(res)
+            }
         }
     }
 
@@ -1058,20 +1124,19 @@ class KarukanInputMethodService : InputMethodService() {
         if (selectedCandidateIndex >= 0) {
             selectedCandidateIndex = -1
         }
-        romajiBuffer = ""
-        currentPreedit += char
-        val displayPreedit = currentPreedit
-        currentLiveCandidate = null
-        currentInputConnection?.setComposingText(displayPreedit, 1)
-        if (!settings.isLiveConversionEnabled && ::composingTextView.isInitialized) {
-            composingTextView.text = getStatusText(displayPreedit)
-        }
-        if (settings.isLiveConversionEnabled) {
-            triggerLiveConversion(displayPreedit)
-        } else if (settings.isShowPhysicalKeyboardSuggestCandidatesEnabled) {
-            triggerSuggestFetch(displayPreedit)
-        } else {
-            clearCandidateBar()
+        val eventList = KeyEventMapper.charToKeyEventDataList(char, false)
+        serviceScope.launch {
+            for (eventData in eventList) {
+                val res = engine.processKeyAsync(
+                    keysym = eventData.keysym,
+                    shift = eventData.shift,
+                    ctrl = eventData.ctrl,
+                    alt = eventData.alt,
+                    superKey = eventData.superKey,
+                    isPress = true
+                )
+                handleIpcResponse(res)
+            }
         }
     }
 
@@ -1117,39 +1182,25 @@ class KarukanInputMethodService : InputMethodService() {
             updateComposingText()
             return
         }
-        if (romajiBuffer.isNotEmpty()) {
-            romajiBuffer = romajiBuffer.dropLast(1)
-            currentPreedit = if (romajiBuffer.isEmpty()) "" else engine.romajiToHiragana(romajiBuffer)
-        } else if (currentPreedit.isNotEmpty()) {
-            currentPreedit = currentPreedit.dropLast(1)
-        }
-
-        if (currentPreedit.isEmpty() && romajiBuffer.isEmpty()) {
-            romajiBuffer = ""
-            currentInputConnection?.finishComposingText()
-            cancelLiveConversion()
-            clearComposingState()
-        } else {
-            currentLiveCandidate = null
-            currentInputConnection?.setComposingText(currentPreedit, 1)
-            if (!settings.isLiveConversionEnabled && ::composingTextView.isInitialized) {
-                composingTextView.text = getStatusText(currentPreedit)
+        if (currentPreedit.isNotEmpty()) {
+            serviceScope.launch {
+                val res = engine.processKeyAsync(XkbKeysym.BACKSPACE)
+                handleIpcResponse(res)
             }
-            if (settings.isLiveConversionEnabled) {
-                triggerLiveConversion(currentPreedit)
-            } else if (settings.isShowPhysicalKeyboardSuggestCandidatesEnabled) {
-                triggerSuggestFetch(currentPreedit)
-            } else {
-                clearCandidateBar()
-            }
-            return
-        }
-        val selectedText = currentInputConnection?.getSelectedText(0)
-        if (!selectedText.isNullOrEmpty()) {
-            currentInputConnection?.commitText("", 1)
         } else {
-            currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
-            currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+            val ic = currentInputConnection
+            if (ic != null) {
+                val selectedText = ic.getSelectedText(0)
+                if (!selectedText.isNullOrEmpty()) {
+                    ic.commitText("", 1)
+                } else {
+                    val deleted = ic.deleteSurroundingText(1, 0)
+                    if (!deleted) {
+                        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+                    }
+                }
+            }
         }
     }
 
@@ -1166,8 +1217,12 @@ class KarukanInputMethodService : InputMethodService() {
         } else if (hasActiveInput) {
             onBackspace()
         } else {
-            currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_FORWARD_DEL))
-            currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_FORWARD_DEL))
+            val ic = currentInputConnection
+            val deleted = ic?.deleteSurroundingText(0, 1) == true
+            if (!deleted) {
+                ic?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_FORWARD_DEL))
+                ic?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_FORWARD_DEL))
+            }
         }
     }
 
@@ -1179,12 +1234,13 @@ class KarukanInputMethodService : InputMethodService() {
         if (selectedCandidateIndex >= 0) {
             onNextCandidate()
         } else if (hasActiveInput) {
-            val query = currentActiveQuery
-            val combinedCandidates = fetchCandidates(query)
-            renderCandidates(query, combinedCandidates)
-            if (currentCandidates.isNotEmpty()) {
-                selectedCandidateIndex = 0
-                updateSelectionPreview()
+            serviceScope.launch {
+                val res = engine.processKeyAsync(XkbKeysym.SPACE)
+                handleIpcResponse(res)
+                if (currentCandidates.isNotEmpty()) {
+                    selectedCandidateIndex = 0
+                    updateSelectionPreview()
+                }
             }
         } else {
             currentInputConnection?.commitText(getSpaceString(), 1)
@@ -1468,71 +1524,35 @@ class KarukanInputMethodService : InputMethodService() {
         liveConversionJob?.cancel()
         liveConversionJob = null
         currentLiveCandidate = null
-        if (currentLiveConversionQueryId > 0) {
-            engine.cancelQuery(currentLiveConversionQueryId)
-        }
     }
 
     private fun fetchCandidates(hiragana: String, queryId: Long = 0, precomputedLeftContext: String? = null): List<String> {
         if (hiragana.isEmpty()) return emptyList()
-
-        val leftContext = precomputedLeftContext ?: if (settings.useContext) {
-            val rawContext = currentInputConnection?.getTextBeforeCursor(settings.contextChars + hiragana.length + 10, 0)?.toString() ?: ""
-            val currentLine = rawContext.substringAfterLast('\n').substringAfterLast('\r')
-            when {
-                hiragana.isNotEmpty() && currentLine.endsWith(hiragana) -> {
-                    currentLine.substring(0, currentLine.length - hiragana.length)
-                }
-
-                currentPreedit.isNotEmpty() && currentLine.endsWith(currentPreedit) -> {
-                    currentLine.substring(0, currentLine.length - currentPreedit.length)
-                }
-
-                else -> {
-                    currentLine
-                }
-            }.trim()
-        } else {
-            ""
-        }
-
-        val nativeFilter = when (activeSourceFilter) {
-            SourceFilter.ALL -> 0
-            SourceFilter.LEARNING -> 1
-            SourceFilter.DICTIONARY -> 2
-            SourceFilter.AI -> 3
-            SourceFilter.SYMBOL -> 4
-        }
-
-        val rawCandidates = engine.convert(hiragana, 50, leftContext, queryId, nativeFilter)
-        return if (settings.isShowCandidateAnnotationsEnabled) {
-            rawCandidates
-        } else {
-            rawCandidates.map { it.extractPureCandidate() }.distinct()
-        }
+        return currentCandidates
     }
 
     private fun performConversion() {
-        if (isEnglishMode) return
-        if (!hasActiveInput) return
-
-        val hiragana = currentActiveQuery
-        val combinedCandidates = fetchCandidates(hiragana)
-
-        renderCandidates(hiragana, combinedCandidates)
-        if (currentCandidates.isNotEmpty()) {
-            selectedCandidateIndex = 0
-            updateSelectionPreview()
+        if (isEnglishMode || !hasActiveInput) return
+        serviceScope.launch {
+            val res = engine.processKeyAsync(XkbKeysym.SPACE)
+            handleIpcResponse(res)
+            if (currentCandidates.isNotEmpty()) {
+                selectedCandidateIndex = 0
+                updateSelectionPreview()
+            }
         }
     }
 
     private fun performConversionNoLearning() {
         if (isEnglishMode || !hasActiveInput) return
-        val hiragana = currentActiveQuery
-        val candidates = fetchCandidates(hiragana)
-        selectedCandidateIndex = 0
-        renderCandidates(hiragana, candidates)
-        updateSelectionPreview()
+        serviceScope.launch {
+            val res = engine.processKeyAsync(XkbKeysym.SPACE)
+            handleIpcResponse(res)
+            if (currentCandidates.isNotEmpty()) {
+                selectedCandidateIndex = 0
+                updateSelectionPreview()
+            }
+        }
     }
 
     private fun convertPreeditTo(convertedText: String) {
@@ -1550,15 +1570,18 @@ class KarukanInputMethodService : InputMethodService() {
 
     private fun convertHiragana() {
         if (!hasActiveInput) return
-        val hiragana = currentActiveQuery
-        convertPreeditTo(hiragana)
+        serviceScope.launch {
+            val res = engine.processKeyAsync(XkbKeysym.F6)
+            handleIpcResponse(res)
+        }
     }
 
     private fun commitKatakanaOrToggleMode() {
         if (hasActiveInput) {
-            val hiragana = currentActiveQuery
-            val katakana = engine.hiraganaToKatakana(hiragana)
-            convertPreeditTo(katakana)
+            serviceScope.launch {
+                val res = engine.processKeyAsync(XkbKeysym.F7)
+                handleIpcResponse(res)
+            }
         } else {
             isKatakanaMode = !isKatakanaMode
             updateComposingText()
@@ -1571,48 +1594,32 @@ class KarukanInputMethodService : InputMethodService() {
             onCandidateSelected(hiragana, currentCandidates[selectedCandidateIndex])
             return
         }
-        if (!hasActiveInput && romajiBuffer.isEmpty()) return
+        if (!hasActiveInput) return
         commitCurrentHiragana()
     }
 
     private fun commitHankakuKatakana() {
         if (!hasActiveInput) return
-        val hiragana = currentActiveQuery
-        val katakana = engine.hiraganaToKatakana(hiragana)
-        val hankakuKatakana = toHankakuKatakana(katakana)
-        convertPreeditTo(hankakuKatakana)
+        serviceScope.launch {
+            val res = engine.processKeyAsync(XkbKeysym.F8)
+            handleIpcResponse(res)
+        }
     }
 
     private fun commitZenkakuAlphanumeric() {
         if (!hasActiveInput) return
-        val raw = currentPreedit
-        val current = currentCandidates.getOrNull(selectedCandidateIndex)
-        val lower = toZenkakuAlphanumeric(raw.lowercase(Locale.getDefault()))
-        val upper = toZenkakuAlphanumeric(raw.uppercase(Locale.getDefault()))
-        val cap = toZenkakuAlphanumeric(raw.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() })
-
-        val target = when (current) {
-            lower -> upper
-            upper -> cap
-            else -> lower
+        serviceScope.launch {
+            val res = engine.processKeyAsync(XkbKeysym.F9)
+            handleIpcResponse(res)
         }
-        convertPreeditTo(target)
     }
 
     private fun commitHankakuAlphanumeric() {
         if (!hasActiveInput) return
-        val raw = currentPreedit
-        val current = currentCandidates.getOrNull(selectedCandidateIndex)
-        val lower = raw.lowercase(Locale.getDefault())
-        val upper = raw.uppercase(Locale.getDefault())
-        val cap = raw.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }
-
-        val target = when (current) {
-            lower -> upper
-            upper -> cap
-            else -> lower
+        serviceScope.launch {
+            val res = engine.processKeyAsync(XkbKeysym.F10)
+            handleIpcResponse(res)
         }
-        convertPreeditTo(target)
     }
 
     private fun reconvert(): Boolean {
@@ -1725,10 +1732,10 @@ class KarukanInputMethodService : InputMethodService() {
 
     private fun onDeleteSelectedCandidate() {
         if (selectedCandidateIndex in currentCandidates.indices) {
-            val pureCand = currentCandidates[selectedCandidateIndex].extractPureCandidate()
-            val hiragana = currentActiveQuery
-            engine.removeLearningEntry(hiragana, pureCand)
-            performConversion()
+            serviceScope.launch {
+                val res = engine.processKeyAsync(XkbKeysym.DELETE, ctrl = true)
+                handleIpcResponse(res)
+            }
         }
     }
 
@@ -1739,12 +1746,15 @@ class KarukanInputMethodService : InputMethodService() {
 
     private fun onCandidateSelected(hiragana: String, cand: String) {
         val pureCand = cand.extractPureCandidate()
-        if (settings.isLearningEnabled) {
-            engine.recordLearning(hiragana, pureCand)
-        }
         lastCommittedSurface = pureCand
         lastCommittedReading = hiragana
+
         currentInputConnection?.commitText(pureCand, 1)
+
+        if (hiragana.isNotEmpty() && pureCand.isNotEmpty()) {
+            engine.recordLearning(hiragana, pureCand)
+        }
+
         clearComposingState()
 
         if (settings.isMoveCursorInsideBracketEnabled && isPairedBracket(pureCand)) {
@@ -1770,25 +1780,9 @@ class KarukanInputMethodService : InputMethodService() {
     }
 
     private fun commitCurrentHiragana() {
-        if (romajiBuffer.isNotEmpty()) {
-            val flushed = engine.romajiToHiraganaFlush(romajiBuffer)
-            if (flushed.isNotEmpty()) {
-                currentPreedit += flushed
-            }
-            romajiBuffer = ""
-        }
         if (!hasActiveInput) return
-        val hiragana = currentActiveQuery
-        val commitTextValue = (currentLiveCandidate ?: hiragana).extractPureCandidate()
-
-        if (settings.isLearningEnabled && commitTextValue != hiragana) {
-            engine.recordLearning(hiragana, commitTextValue)
-        }
-
-        lastCommittedSurface = commitTextValue
-        lastCommittedReading = hiragana
-        currentInputConnection?.commitText(commitTextValue, 1)
-        clearComposingState()
+        val res = engine.commit()
+        handleIpcResponse(res)
     }
 
     // ---------------------------------------------------------------------------------------------

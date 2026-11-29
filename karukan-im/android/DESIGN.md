@@ -40,17 +40,18 @@ graph TD
 - **`KarukanInputMethodService.kt`**:
   - Android IME のライフサイクル (`onCreate`, `onStartInputView`, `onWindowHidden`, `onFinishInputView`) を管理。
   - 物理キーボードおよびソフトキーボードからのキーイベント (`onKeyDown`, `onKeyUp`) を処理し、確定文字列のコミットや変換セッションを制御。
+  - UI 候補タップ時は選択候補を直接コミット (`currentInputConnection.commitText`) し、`engine.recordLearning()` および `clearComposingState()` を実行して学習・エンジン状態を同期。
 - **`KarukanInputView.kt`**:
   - ソフトキーボードのビュー階層のルート。
-  - インライン候補バー、メインキーボード、絵文字・記号パレット、候補展開フローの表示状態を統合管理。
+  - インライン候補バー、メインキーボード（枠線なしすっきりスタイル）、絵文字・記号パレット、候補展開フローの表示状態を統合管理。
 - **候補描画・オーバーレイコンポーネント**:
-  - `CandidateRenderer.kt`: 水平バー、展開フロー、フローティング候補のビュー生成・スタイリング・レンダリングの共通ロジック。
+  - `CandidateRenderer.kt`: 水平バー、展開フロー、フローティング候補のビュー生成・スタイリング・レンダリングの共通ロジック。各候補 View へ `ConstantState.newDrawable().mutate()` により独立した Drawable インスタンスを割り当てることでテキスト長に応じた適切な背景サイズ描画を実現し、`isFocusable = false` によりタッチタップイベントを即座に処理。
   - `FloatingCandidateOverlay.kt`: 物理キーボード接続時にカーソル位置に追従する独立した `PopupWindow` フローティング候補表示マネージャー。
   - `FloatingTooltipOverlay.kt`: ショートカット実行時や状態通知用のフローティングツールチップ表示。
 
 ### 2.2. エンジンブリッジ・設定レイヤー
 - **`KarukanEngine.kt`**:
-  - Native メソッド (`nativeConvert`, `nativeUpdateEngineConfig`, `nativeRecordLearning` 等) の宣言および JNI ラッパー。
+  - Native メソッド (`nativeProcessKey`, `nativeProcessRequest`, `nativeCommit`, `nativeUpdateEngineConfig`, `nativeSetSurroundingContext` 等) の宣言および JNI ラッパー。
   - 演算スレッド数の動的最適化 (`calculateOptimalNThreads()`)。
 - **`EngineAssetPreparer.kt`**:
   - アセット領域 (`assets/`) に配置された GGUF モデル (`jinen-v2-xsmall-Q8_0.gguf`), Tokenizer (`tokenizer.json`), システム辞書 (`dict.tgz`) を内部ストレージへ非同期展開・準備するドライバ。
@@ -77,13 +78,14 @@ graph TD
 
 ## 3. データフローとスレッドモデル
 
-### 3.1. 非同期推論フロー
-かな漢字変換のリアルタイム推論 (`nativeConvert`) は、メインスレッドのブロッキングを防ぐため、Kotlin Coroutines (`Dispatchers.IO`) を用いて非同期実行されます。
+### 3.1. キー駆動型 IPC 推論 & コミットフロー
+かな漢字変換のリアルタイム推論・キーイベント処理は、キー駆動型 IPC (`IpcRequest` / `IpcResponse`) により高速実行されます。
 
-1. ユーザーがキー入力を行うと、`KarukanInputMethodService` がクエリ文字列を生成。
-2. `KarukanEngine.convert()` が `Dispatchers.IO` 上でネイティブ関数 `nativeConvert` を呼び出し。
-3. 推論中の新たな入力発生時には、`nativeCancelQuery(queryId)` により既存の推論を即座にキャンセルし、レスポンス遅延を防止。
-4. 取得された候補リストをメインスレッドにディスパッチし、`CandidateRenderer` および `KarukanInputView` を更新。
+1. **キー入力・エンジン処理**:
+   - ユーザーのキー入力時に `KarukanEngine.processKey(...)` が `nativeProcessKey` を呼出し、Preedit 更新、`IpcAction.ShowCandidates`、`IpcAction.Commit` 等の UI アクションを単一の JSON レスポンスで受信。
+2. **確定（コミット）処理**:
+   - **エンジン起因の確定**（Enter / キー変換）: ネイティブエンジンからの `IpcAction.Commit(text)` に基づき `handleIpcResponse` 内で `InputConnection.commitText(text, 1)` を実行。
+   - **UI起因の候補タップ確定**: `CandidateRenderer` から選択された候補文字列 `pureCand` を直接 `InputConnection.commitText(pureCand, 1)` でコミットし、`engine.recordLearning(hiragana, pureCand)` で学習履歴へ反映した後、`clearComposingState()` で未確定表示およびエンジン状態をリセット。
 
 ### 3.2. アセット初期化パイプライン
 アプリ起動時に `EngineAssetPreparer` がバックグラウンドスレッドで以下を実行:

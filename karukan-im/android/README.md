@@ -52,25 +52,73 @@ Android 向け Karukan IME フロントエンドモジュールです。
 
 ```text
 android/
-├── app/                      # Android アプリケーションモジュール (Kotlin)
+├── app/                      # Android アプリケーションモジュール (Kotlin & C++/Rust)
 │   ├── src/main/java/        # IME サービス、エンジンブリッジ、設定アクティビティ、キーボードUI・手書き認識
+│   ├── src/main/cpp/         # JNI ブリッジ用 Rust ソースコード (lib.rs, ipc.rs, config.rs, Cargo.toml)
 │   ├── src/main/res/         # レイアウト XML、Preference XML、各種リソース
 │   └── build.gradle.kts      # モジュールレベル Gradle ビルドスクリプト
-├── src/                      # JNI ブリッジ用 Rust ソースコード (lib.rs)
-├── Cargo.toml                # Rust クレート設定
 ├── build.ps1                 # Rust NDK クロスコンパイル用 PowerShell スクリプト
 └── .gitignore                # モジュール専用 Git 除外設定
 ```
 
-## ビルド環境および手順
+## ビルド環境および必要なツール (Build Prerequisites & Tools)
 
-### 前提条件
-- **JDK**: 17
-- **Android SDK**: API レベル 35 以上 (compileSdk / targetSdk 37)
-- **Android NDK**: 設定された NDK バージョン
-- **Rust Toolchain**: `aarch64-linux-android` 等のターゲットが組み込まれていること
+本プロジェクトのビルド（Kotlin フロントエンドおよび Rust ネイティブ JNI ライブラリのクロスコンパイル）には、以下のツール群が必要です。
 
-### ビルドコマンド
+### 1. 必須ツール一覧
+- **JDK (Java Development Kit)**: JDK 17 以上（または Android Studio 同梱の OpenJDK）
+- **Rust Toolchain**:
+  - **`rustc`**: Rust コンパイラ (1.75 以上推奨)
+  - **`cargo`**: Rust パッケージマネージャー & ビルドツール
+  - **`rustup`**: Rust ツールチェーンおよびターゲット管理ツール
+  - **ARM64 ターゲット (`aarch64-linux-android`)**: Android 向け NDK クロスコンパイルターゲット
+    ```powershell
+    rustup target add aarch64-linux-android
+    ```
+- **Android SDK & ツール群**:
+  - **Android SDK**: API レベル 35 以上 (compileSdk / targetSdk 37)
+  - **Android NDK**: NDK r25 以上推奨（環境変数 `ANDROID_NDK_HOME` または `ANDROID_NDK_ROOT` の設定）
+  - **Platform-tools (`adb`)**: 実機・エミュレータへの APK インストール用
+- **シェルスプリクト環境**:
+  - **PowerShell 5.1+** (Windows 環境): `build.ps1` スクリプト経由での Cargo クロスコンパイル実行用
+  - **bash / zsh** (Linux / macOS 環境): Gradle スクリプト実行用
+- **Git**: ソースコードおよびサードパーティライセンスアセット管理
+
+---
+
+### Windows でのビルド手順
+
+#### 1. PowerShell / CMD でのコマンドラインビルド
+
+1. モジュールディレクトリへ移動:
+   ```powershell
+   cd karukan-im/android
+   ```
+
+2. (任意) Rust JNI ライブラリ単体のクロスコンパイルテスト (`cargo` / `build.ps1` の動作確認):
+   ```powershell
+   powershell.exe -ExecutionPolicy Bypass -File .\build.ps1
+   ```
+
+3. デバッグ用 APK のビルド (`buildRust` タスクにより `cargo` クロスコンパイルおよび Gradle ビルドが自動実行されます):
+   ```powershell
+   .\gradlew.bat assembleDebug
+   ```
+
+4. 接続中の実機 / エミュレータへのインストール:
+   ```powershell
+   .\gradlew.bat installDebug
+   ```
+
+#### 2. Android Studio (Windows) でのビルド
+
+1. Android Studio を起動し、`karukan-im/android` ディレクトリを Gradle プロジェクトとして開きます。
+2. SDK Manager から **Android SDK 35/37** および **Android NDK** がインストールされていることを確認します。
+3. 端末またはエミュレータを選択し、`Run 'app'` (`Shift + F10`) を実行します。Gradle ビルド時に `buildRust` タスクが自動実行され、`build.ps1` を通じて Rust ライブラリのビルドと APK の生成・インストールが行われます。
+
+---
+
+### Linux / macOS でのビルド手順
 
 1. モジュールディレクトリへ移動:
    ```bash
